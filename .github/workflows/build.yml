@@ -1,0 +1,192 @@
+name: Build modules
+
+# Builds pingu_policy for every SteamOS kernel that has no module from the current sources yet, tests
+# it in a VM and publishes it, signed, in the release `interface-<N>`.
+# Needs the secret MODULE_SIGNING_KEY: the Ed25519 key (PEM) whose public half the launcher embeds.
+
+on:
+    schedule:
+        - cron: "41 */6 * * *"
+    workflow_dispatch:
+        inputs:
+            ref:
+                description: Pingu Launcher tag or branch (default is its latest release)
+            force:
+                description: Rebuild every kernel
+                type: boolean
+    push:
+        branches: [master]
+        paths: [modules.py, .github/workflows/build.yml]
+
+concurrency:
+    group: build
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+env:
+    SOURCE_REPOSITORY: MagicalBroccoli/Pingu-Launcher
+
+jobs:
+    plan:
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: write
+        outputs:
+            matrix: ${{ steps.plan.outputs.matrix }}
+            count: ${{ steps.plan.outputs.count }}
+            interface: ${{ steps.plan.outputs.interface }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Choose the sources
+              id: ref
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REF: ${{ inputs.ref }}
+              run: |
+                  set -euo pipefail
+                  ref=${REF:-$(gh api "repos/$SOURCE_REPOSITORY/releases/latest" -q .tag_name)}
+                  echo "Building from $ref"
+                  echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+            - uses: actions/checkout@v4
+              with:
+                  repository: ${{ env.SOURCE_REPOSITORY }}
+                  ref: ${{ steps.ref.outputs.ref }}
+                  path: source
+
+            - name: List the kernels without a current module
+              id: plan
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  FORCE: ${{ inputs.force }}
+              run: |
+                  set -euo pipefail
+                  mkdir -p .work/published
+                  interface=$(cat source/pingu-policy/interface 2>/dev/null || true)
+                  if [ -n "$interface" ] && gh release view "interface-$interface" > /dev/null 2>&1; then
+                    gh release download "interface-$interface" --pattern '*.json' --dir .work/published
+                  fi
+                  force=
+                  if [ "$FORCE" = true ]; then force=--force; fi
+                  matrix=$(python3 modules.py plan --source source $force)
+                  echo "$matrix" | jq -r '.include[].name'
+                  echo "matrix=$(echo "$matrix" | jq -c .)" >> "$GITHUB_OUTPUT"
+                  echo "count=$(echo "$matrix" | jq '.include | length')" >> "$GITHUB_OUTPUT"
+                  echo "interface=$interface" >> "$GITHUB_OUTPUT"
+
+            # Keeps a kernel even when the channel moves on before a module could be built, and
+            # the commits keep GitHub from disabling the schedule.
+            - name: Record new kernels
+              run: |
+                  if git diff --quiet kernels.json; then exit 0; fi
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git commit -q -m "chore: record new SteamOS kernels" kernels.json
+                  git push -q
+
+    build:
+        needs: plan
+        if: needs.plan.outputs.count != '0'
+        name: ${{ matrix.name }}
+        runs-on: ubuntu-24.04
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/checkout@v4
+              with:
+                  repository: ${{ env.SOURCE_REPOSITORY }}
+                  ref: ${{ matrix.source_commit }}
+                  path: source
+
+            - name: Install system packages
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends \
+                    build-essential pkg-config clang lld podman python3 curl
+
+            # The modules are tested in a VM, which needs KVM.
+            - name: Enable KVM
+              run: |
+                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+                    | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                  sudo udevadm control --reload-rules
+                  sudo udevadm trigger --name-match=kvm
+                  test -w /dev/kvm
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: x86_64-unknown-linux-musl
+
+            - uses: actions/cache@v4
+              with:
+                  path: source/.work/downloads
+                  key: musl-1.2.5
+
+            - name: Build the test programs
+              run: make -C source bootstrap pingu-policy/validation/manifest.json
+
+            # Valve builds its kernels on Arch Linux (a new GCC, pahole and objtool libraries that
+            # Ubuntu lacks), so the module is built and tested in an Arch container with KVM.
+            - name: Build and test the module
+              env:
+                  KERNEL: ${{ toJSON(matrix) }}
+              run: |
+                  podman run --rm --device /dev/kvm -e KERNEL -v "$PWD:/src" -w /src docker.io/archlinux/archlinux:base-devel \
+                    sh -ec 'pacman -Syu --noconfirm --needed python pahole libelf bc zstd qemu-system-x86 >/dev/null
+                            python3 modules.py build --source source'
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: module-${{ strategy.job-index }}
+                  path: out/
+                  if-no-files-found: error
+
+    publish:
+        needs: [plan, build]
+        # Publishes what was built even when some kernels failed; those are tried again next time.
+        if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: module-*
+                  path: out
+                  merge-multiple: true
+
+            - name: Sign and publish
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  MODULE_SIGNING_KEY: ${{ secrets.MODULE_SIGNING_KEY }}
+                  INTERFACE: ${{ needs.plan.outputs.interface }}
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  metadata=(out/*.json)
+                  if [ ${#metadata[@]} -eq 0 ]; then
+                    echo "No module was built" >&2
+                    exit 1
+                  fi
+                  key="$RUNNER_TEMP/signing.pem"
+                  (umask 077; printf '%s\n' "$MODULE_SIGNING_KEY" > "$key")
+                  for file in "${metadata[@]}"; do
+                    openssl pkeyutl -sign -inkey "$key" -rawin -in "$file" -out "$file.sig"
+                  done
+                  rm "$key"
+                  tag="interface-$INTERFACE"
+                  if ! gh release view "$tag" > /dev/null 2>&1; then
+                    gh release create "$tag" --title "Modules for interface $INTERFACE" \
+                      --notes "pingu_policy for SteamOS kernels, named by kernel build ID. Pingu Launcher downloads them; the sources are in https://github.com/$SOURCE_REPOSITORY at the commit in each .json file."
+                  fi
+                  # The module first: a launcher checks it against the metadata it read before.
+                  gh release upload "$tag" out/*.ko --clobber
+                  gh release upload "$tag" out/*.json out/*.json.sig --clobber
