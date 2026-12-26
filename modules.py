@@ -169,7 +169,8 @@ def plan(arguments: argparse.Namespace) -> int:
     include = [
         entry
         | {
-            "name": entry["kernel_package"].removesuffix("-x86_64.pkg.tar.zst"),
+            # The channels can hold different builds under one package name.
+            "name": f"{entry['kernel_package'].removesuffix('-x86_64.pkg.tar.zst')} ({entry['repository']})",
             "module_sources": digest,
             "source_commit": git(source, "rev-parse", "HEAD").strip(),
         }
@@ -235,7 +236,14 @@ def build_module(entry: dict, arguments: argparse.Namespace, log: Path) -> None:
     identity = kernel_build_id(headers / "vmlinux")
 
     policy = base / "pingu-policy"
-    shutil.copytree(arguments.source / "pingu-policy", policy)
+    # A used checkout has the outputs of a local build, which make would take as current.
+    shutil.copytree(
+        arguments.source / "pingu-policy",
+        policy,
+        ignore=shutil.ignore_patterns(
+            "*.o", "*.ko", "*.mod", "*.mod.c", ".*.cmd", "profile.generated.*"
+        ),
+    )
     config = (headers / ".config").read_text().splitlines()
     llvm = ["LLVM=1"] if "CONFIG_CC_IS_CLANG=y" in config else []
     run(
