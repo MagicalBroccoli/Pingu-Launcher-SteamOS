@@ -14,6 +14,9 @@ on:
             force:
                 description: Rebuild every kernel
                 type: boolean
+            attempt:
+                description: Set by the workflow when it starts itself again
+                default: "1"
     push:
         branches: [master]
         paths: [modules.py, .github/workflows/build.yml]
@@ -37,6 +40,7 @@ jobs:
             matrix: ${{ steps.plan.outputs.matrix }}
             count: ${{ steps.plan.outputs.count }}
             interface: ${{ steps.plan.outputs.interface }}
+            ref: ${{ steps.ref.outputs.ref }}
         steps:
             - uses: actions/checkout@v4
 
@@ -96,44 +100,61 @@ jobs:
             fail-fast: false
             matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
         steps:
-            - uses: actions/checkout@v4
+            # The modules are tested in a VM. GitHub puts some jobs on machines without KVM, with no
+            # label to avoid them, so such a job builds nothing and the workflow tries again.
+            - name: Check for KVM
+              id: kvm
+              run: |
+                  if [ -e /dev/kvm ]; then
+                    sudo chmod 666 /dev/kvm
+                    echo "available=true" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "::notice::This runner has no /dev/kvm"
+                    touch no-kvm
+                  fi
+
+            - uses: actions/upload-artifact@v4
+              if: steps.kvm.outputs.available != 'true'
+              with:
+                  name: no-kvm-${{ strategy.job-index }}
+                  path: no-kvm
 
             - uses: actions/checkout@v4
+              if: steps.kvm.outputs.available == 'true'
+
+            - uses: actions/checkout@v4
+              if: steps.kvm.outputs.available == 'true'
               with:
                   repository: ${{ env.SOURCE_REPOSITORY }}
                   ref: ${{ matrix.source_commit }}
                   path: source
 
             - name: Install system packages
+              if: steps.kvm.outputs.available == 'true'
               run: |
                   sudo apt-get update
                   sudo apt-get install -y --no-install-recommends \
                     build-essential pkg-config clang lld podman python3 curl
 
-            # The modules are tested in a VM, which needs KVM.
-            - name: Enable KVM
-              run: |
-                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-                    | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-                  sudo udevadm control --reload-rules
-                  sudo udevadm trigger --name-match=kvm
-                  test -w /dev/kvm
-
             - uses: dtolnay/rust-toolchain@stable
+              if: steps.kvm.outputs.available == 'true'
               with:
                   targets: x86_64-unknown-linux-musl
 
             - uses: actions/cache@v4
+              if: steps.kvm.outputs.available == 'true'
               with:
                   path: source/.work/downloads
                   key: musl-1.2.5
 
             - name: Build the test programs
+              if: steps.kvm.outputs.available == 'true'
               run: make -C source bootstrap pingu-policy/validation/manifest.json
 
             # Valve builds its kernels on Arch Linux (a new GCC, pahole and objtool libraries that
             # Ubuntu lacks), so the module is built and tested in an Arch container with KVM.
             - name: Build and test the module
+              if: steps.kvm.outputs.available == 'true'
               env:
                   KERNEL: ${{ toJSON(matrix) }}
               run: |
@@ -142,6 +163,7 @@ jobs:
                             python3 modules.py build --source source'
 
             - uses: actions/upload-artifact@v4
+              if: steps.kvm.outputs.available == 'true'
               with:
                   name: module-${{ strategy.job-index }}
                   path: out/
@@ -154,6 +176,7 @@ jobs:
         runs-on: ubuntu-24.04
         permissions:
             contents: write
+            actions: write
         steps:
             - uses: actions/checkout@v4
 
@@ -162,6 +185,11 @@ jobs:
                   pattern: module-*
                   path: out
                   merge-multiple: true
+
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: no-kvm-*
+                  path: skipped
 
             - name: Sign and publish
               env:
@@ -173,6 +201,8 @@ jobs:
                   shopt -s nullglob
                   metadata=(out/*.json)
                   if [ ${#metadata[@]} -eq 0 ]; then
+                    skipped=(skipped/*)
+                    if [ ${#skipped[@]} -gt 0 ]; then exit 0; fi
                     echo "No module was built" >&2
                     exit 1
                   fi
@@ -190,3 +220,20 @@ jobs:
                   # The module first: a launcher checks it against the metadata it read before.
                   gh release upload "$tag" out/*.ko --clobber
                   gh release upload "$tag" out/*.json out/*.json.sig --clobber
+
+            - name: Try the kernels without KVM again
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SOURCE_REF: ${{ needs.plan.outputs.ref }}
+                  ATTEMPT: ${{ inputs.attempt || '1' }}
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  skipped=(skipped/*)
+                  if [ ${#skipped[@]} -eq 0 ]; then exit 0; fi
+                  if [ "$ATTEMPT" -ge 6 ]; then
+                    echo "::warning::${#skipped[@]} kernels found no runner with KVM; the next scheduled run builds them"
+                    exit 0
+                  fi
+                  # A dispatch is the one event that a workflow's own token can start.
+                  gh workflow run build.yml --ref "$GITHUB_REF_NAME" -f ref="$SOURCE_REF" -f attempt=$((ATTEMPT + 1))
